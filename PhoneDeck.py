@@ -41,7 +41,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal, QThread, QTimer
 
 APP_NAME = "PhoneDeck"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 IS_WINDOWS = sys.platform.startswith("win")
 IS_LINUX = sys.platform.startswith("linux")
