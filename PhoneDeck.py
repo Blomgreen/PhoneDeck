@@ -2,18 +2,29 @@
 """
 PhoneDeck — a control deck for many phones at once.
 
-Discovers phones over ADB, drives one scrcpy stream per device, tiles the
-stream windows into an optimal grid, watches over them (auto-restart, resume
-on reconnect) and shows live battery / status on polished dark cards.
+Discovers phones over ADB and runs one scrcpy per device, embedding each
+scrcpy window *inside* the app: the stream is reparented into the device
+card's video area (X11), rendered by scrcpy itself with its native input
+(click = tap, drag = swipe, right-click = Back, keyboard types into the
+phone). Any view can be popped out into a separate window — the same window
+is reparented, the stream never restarts — and popped back in again.
 
-Linux is the primary target (X11/XWayland + xdotool tiling).
-Windows works too via a ctypes-based tiler (best effort).
+The deck watches over the streams (auto-restart, resume on reconnect) and
+shows live battery / status on polished dark cards. A hard-refresh button
+re-scans devices, revives stuck streams and reaps orphan windows — no need
+to close and reopen the app.
 
-Single file; needs PySide6 plus scrcpy + adb on PATH.
+Linux is the primary target (X11/XWayland; embedding and tiling need
+xdotool). Without xdotool — or on Windows — streams simply run as their
+own scrcpy windows.
+
+Single file; needs PySide6 plus scrcpy + adb on PATH (xdotool for embedded
+views and window tiling).
 """
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
@@ -21,6 +32,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -29,7 +41,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal, QThread, QTimer
 
 APP_NAME = "PhoneDeck"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.3.0"
 
 IS_WINDOWS = sys.platform.startswith("win")
 IS_LINUX = sys.platform.startswith("linux")
@@ -148,8 +160,9 @@ def config_dir() -> str:
 
 
 DEFAULT_CONFIG = {
-    "ui": {"geometry": None, "auto_tile": True},
+    "ui": {"geometry": None, "auto_tile": True, "popout_geoms": {}},
     "poll_interval_s": 3.0,
+    "autostart_streams": False,   # start every online stream when the app opens
     "defaults": {
         "bitrate": "4M",
         "max_size": 0,          # 0 = native resolution
@@ -161,7 +174,7 @@ DEFAULT_CONFIG = {
     "restart_base_s": 2.0,
     "restart_cap_s": 30.0,
     "devices": {},              # serial -> partial opts overrides
-    "tools": {"adb": "", "scrcpy": ""},
+    "tools": {"adb": "", "scrcpy": "", "ffmpeg": ""},
 }
 
 
@@ -331,6 +344,13 @@ class Adb:
         self._enrich_ttl = 300.0
         self._batt_cache = {}       # serial -> (level, charging) last known good
         self._audio_cache = {}      # serial -> {level, max, muted} last known good
+        self._disp_cache = {}       # serial -> (ts, (w, h) | None) display size
+
+    def clear_caches(self):
+        """Drop cached model/resolution reads so a hard refresh re-probes
+        every device (battery / audio fallbacks are kept on purpose)."""
+        self._enrich_cache.clear()
+        self._disp_cache.clear()
 
     def devices(self) -> list:
         r = run_cmd([self.path, "devices", "-l"], timeout=8)
@@ -403,6 +423,44 @@ class Adb:
         """KEYCODE_VOLUME_MUTE = 164. (27 is KEYCODE_CAMERA — never use it.)"""
         r = run_cmd([self.path, "-s", serial, "shell", "input keyevent 164"], timeout=10)
         return bool(r and r.returncode == 0)
+
+    # -- touch injection for the embedded video views -------------------------
+    def tap(self, serial: str, x: int, y: int) -> bool:
+        r = run_cmd([self.path, "-s", serial, "shell",
+                     f"input tap {int(x)} {int(y)}"], timeout=10)
+        return bool(r and r.returncode == 0)
+
+    def swipe(self, serial: str, x1: int, y1: int, x2: int, y2: int,
+              ms: int = 300) -> bool:
+        r = run_cmd([self.path, "-s", serial, "shell",
+                     f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} "
+                     f"{max(60, int(ms))}"], timeout=15)
+        return bool(r and r.returncode == 0)
+
+    def keyevent(self, serial: str, code) -> bool:
+        c = int(code) if isinstance(code, int) else str(code)
+        r = run_cmd([self.path, "-s", serial, "shell",
+                     f"input keyevent {c}"], timeout=10)
+        return bool(r and r.returncode == 0)
+
+    def display_size(self, serial: str):
+        """Current display size (override wins over physical) for mapping
+        normalized video coordinates into `input tap/swipe` space. Short
+        cache — orientation can change at any time."""
+        now = time.time()
+        hit = self._disp_cache.get(serial)
+        if hit and now - hit[0] < 20.0:
+            return hit[1]
+        size = None
+        r = run_cmd([self.path, "-s", serial, "shell", "wm size"], timeout=6)
+        if r and r.returncode == 0:
+            m = re.search(r"Override size:\s*(\d+)x(\d+)", r.stdout)
+            if not m:
+                m = re.search(r"Physical size:\s*(\d+)x(\d+)", r.stdout)
+            if m:
+                size = (int(m.group(1)), int(m.group(2)))
+        self._disp_cache[serial] = (now, size)
+        return size
 
     def enrich(self, serial: str) -> dict:
         """Manufacturer, Android version, screen size — cached per device."""
@@ -728,6 +786,7 @@ class StreamState:
     running: bool = False
     desired: bool = False          # user wants it up (drives auto-resume)
     ever_started: bool = False
+    blocked: bool = False          # auto-restart off + stream ended -> manual only
     pid: Optional[int] = None
     started_at: float = 0.0
     attempts: int = 0
@@ -736,9 +795,303 @@ class StreamState:
     message: str = ""
 
 
+# --------------------------------------------------------------------------
+# Embedded video pipeline
+# --------------------------------------------------------------------------
+
+# Embedding = reparenting scrcpy's own window into the app; that needs X11
+# tooling. Without it, streams run as their own top-level windows.
+EMBED_SUPPORTED = IS_LINUX
+
+
+def x_search_window(xdotool: str, title: str) -> Optional[int]:
+    """Window id of the (first) window whose title matches, else None."""
+    r = run_cmd([xdotool, "search", "--name", "^" + re.escape(title) + "$"],
+                timeout=4)
+    if r and r.stdout.strip():
+        try:
+            return int(r.stdout.strip().splitlines()[0].strip())
+        except ValueError:
+            pass
+    return None
+
+
+def x_reparent(xdotool: str, wid: int, parent_wid: int) -> bool:
+    r = run_cmd([xdotool, "windowreparent", str(wid), str(parent_wid)],
+                timeout=4)
+    return bool(r and r.returncode == 0)
+
+
+def x_move_resize(xdotool: str, wid: int, x: int, y: int, w: int, h: int) -> bool:
+    run_cmd([xdotool, "windowmove", str(wid), str(x), str(y)], timeout=4)
+    r = run_cmd([xdotool, "windowsize", str(wid), str(w), str(h)], timeout=4)
+    return bool(r and r.returncode == 0)
+
+
+def x_window_geometry(xdotool: str, wid: int):
+    """(x, y, w, h) of a window's client area, or None if it cannot be read."""
+    r = run_cmd([xdotool, "getwindowgeometry", "--shell", str(wid)], timeout=4)
+    if not r:
+        return None
+    vals = {}
+    for line in r.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    try:
+        return (int(vals["X"]), int(vals["Y"]),
+                int(vals["WIDTH"]), int(vals["HEIGHT"]))
+    except (KeyError, ValueError):
+        return None
+
+
+def x_window_gone(xdotool: str, wid: int) -> bool:
+    r = run_cmd([xdotool, "getwindowname", str(wid)], timeout=4)
+    return r is None or r.returncode != 0
+
+
+class StreamFeed(QtCore.QObject):
+    """One scrcpy process per device, with its video window embedded in the app.
+
+    scrcpy renders the phone screen into its own SDL window. PhoneDeck finds
+    that window (by its unique title) and *reparents* it into the device
+    card's video host widget — the stream then lives inside PhoneDeck,
+    rendered by scrcpy itself, with scrcpy's native input (click = tap,
+    drag = swipe, right-click = Back, keyboard types into the phone).
+
+    Popping out reparents the same window into the popped-out window and
+    re-embedding reparents it back — the scrcpy process, and therefore the
+    stream, never restarts.
+
+    scrcpy sizes its own window to the video's aspect ratio (including on
+    rotation); `geometry` reports that, and the card adapts its video area
+    so landscape games get a landscape view instead of a letterboxed strip.
+    """
+    died = Signal(str)             # pipeline stopped unexpectedly
+    geometry = Signal(int, int)    # scrcpy window size (w, h) — video aspect
+    embedded = Signal(bool)        # window reparented into the app (or not)
+
+    def __init__(self, scrcpy: str, serial: str, opts, parent=None):
+        super().__init__(parent)
+        self.scrcpy_path = scrcpy
+        self.serial = serial
+        self.opts = opts
+        self.scrcpy_proc: Optional[subprocess.Popen] = None
+        self._stop = False
+        self._host = None               # QWidget the window is embedded into
+        self._wid: Optional[int] = None
+        self._embedded_parent: Optional[int] = None
+        self._win_size = None           # last observed (w, h)
+        self._lock = threading.Lock()
+        self._watch: Optional[threading.Thread] = None
+        self._scrcpy_log = None
+        self.xdotool = shutil.which("xdotool")
+
+    # -- lifecycle -------------------------------------------------------------
+    @property
+    def alive(self) -> bool:
+        if self._stop:
+            return False
+        p = self.scrcpy_proc
+        return p is not None and p.poll() is None
+
+    @property
+    def window_size(self):
+        return self._win_size
+
+    @property
+    def is_embedded(self) -> bool:
+        return self._wid is not None and self._embedded_parent is not None
+
+    def start(self) -> bool:
+        self._stop = False
+        if not self.xdotool or not os.environ.get("DISPLAY"):
+            self.died.emit("no X11 tooling (xdotool/DISPLAY) — cannot embed")
+            return False
+        cmd = build_scrcpy_cmd(self.scrcpy_path, self.serial, self.opts)
+        cmd.append("--window-borderless")   # clean embedded child window
+        env = dict(os.environ)
+        env["SDL_VIDEODRIVER"] = "x11"
+        kw = popen_kwargs()
+        kw["env"] = env
+        logdir = os.path.join(config_dir(), "logs")
+        try:
+            os.makedirs(logdir, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", self.serial)
+            self._scrcpy_log = open(os.path.join(logdir, f"{safe}.scrcpy.log"), "wb")
+            kw["stderr"] = self._scrcpy_log
+        except OSError:
+            self._scrcpy_log = None
+        try:
+            self.scrcpy_proc = subprocess.Popen(cmd, **kw)
+        except OSError as e:
+            self._kill()
+            self.died.emit(f"failed to start scrcpy: {e}")
+            return False
+        self._watch = threading.Thread(target=self._watch_loop, daemon=True)
+        self._watch.start()
+        return True
+
+    def register_host(self, widget):
+        """Embed the scrcpy window into `widget` (a card view or pop-out)."""
+        with self._lock:
+            self._host = widget
+            if self._wid is not None:
+                self._embed_locked(widget)
+
+    def detach_host(self, widget=None):
+        with self._lock:
+            if widget is None or self._host is widget:
+                self._host = None
+
+    def stop(self):
+        self._stop = True
+        self._kill()
+        if self._scrcpy_log is not None:
+            try:
+                self._scrcpy_log.close()
+            except OSError:
+                pass
+            self._scrcpy_log = None
+
+    def _kill(self):
+        p = self.scrcpy_proc
+        if p is not None:
+            try:
+                p.terminate()
+                try:
+                    p.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+            except OSError:
+                pass
+
+    # -- embedding -------------------------------------------------------------
+    def _embed_locked(self, widget) -> bool:
+        try:
+            host_wid = int(widget.winId())
+        except (RuntimeError, TypeError, ValueError):
+            return False
+        ok = x_reparent(self.xdotool, self._wid, host_wid)
+        if ok:
+            w, h = max(1, widget.width()), max(1, widget.height())
+            x_move_resize(self.xdotool, self._wid, 0, 0, w, h)
+            self._embedded_parent = host_wid
+            self._win_size = (w, h)   # forced size — not a video-size signal
+            self.embedded.emit(True)
+        return ok
+
+    # -- watch thread ------------------------------------------------------------
+    def _report_death(self):
+        reason = "stream ended"
+        lf = self._scrcpy_log
+        if lf is not None:
+            try:
+                lf.flush()
+                with open(lf.name, "rb") as f:
+                    f.seek(max(0, os.fstat(f.fileno()).st_size - 4000))
+                    tail = f.read().decode("utf-8", "replace")
+                good = [l for l in tail.splitlines() if l.strip()]
+                if good:
+                    reason = good[-1].strip()[:140]
+            except OSError:
+                pass
+        rc = self.scrcpy_proc.poll() if self.scrcpy_proc is not None else None
+        self.died.emit(f"{reason} (exit {rc})" if rc is not None else reason)
+
+    def _watch_loop(self):
+        title = window_title(self.serial)
+        started = time.time()
+        missing_since: Optional[float] = None
+        while not self._stop:
+            proc = self.scrcpy_proc
+            if proc is not None and proc.poll() is not None:
+                self._report_death()
+                return
+
+            wid = self._wid
+            if wid is not None and x_window_gone(self.xdotool, wid):
+                with self._lock:
+                    self._wid = None
+                    self._embedded_parent = None
+                missing_since = time.time()
+            elif wid is None:
+                if missing_since is None:
+                    if time.time() - started > 45:
+                        self.died.emit("stream window never appeared")
+                        return
+                elif time.time() - missing_since > 15:
+                    self.died.emit("stream window disappeared")
+                    return
+                found = x_search_window(self.xdotool, title)
+                if found is not None:
+                    with self._lock:
+                        self._wid = found
+                        host = self._host
+                    missing_since = None
+                    # scrcpy maps its window at a placeholder size first, then
+                    # resizes it to the video's aspect ratio when the first
+                    # frame arrives (and again on rotation). Give it a moment
+                    # to settle, then report that size BEFORE we force the
+                    # host's size — the card adapts to the real orientation
+                    # instead of letterboxing into a placeholder-shaped box.
+                    time.sleep(1.2)
+                    if self._stop:
+                        return
+                    geo0 = x_window_geometry(self.xdotool, found)
+                    if geo0 and geo0[2] > 0 and geo0[3] > 0:
+                        self._win_size = (geo0[2], geo0[3])
+                        self.geometry.emit(geo0[2], geo0[3])
+                    if host is not None:
+                        # pre-position over the host, then embed — minimises
+                        # the flash of the standalone window
+                        try:
+                            gp = host.mapToGlobal(QtCore.QPoint(0, 0))
+                            x_move_resize(self.xdotool, found, gp.x(), gp.y(),
+                                          max(1, host.width()),
+                                          max(1, host.height()))
+                        except (RuntimeError, AttributeError):
+                            pass
+                        self._embed_locked(host)
+                time.sleep(0.4)
+                continue
+
+            with self._lock:
+                host = self._host
+            # (re-)embed whenever the host changed or the window is detached
+            if host is not None:
+                try:
+                    host_wid = int(host.winId())
+                except (RuntimeError, TypeError, ValueError):
+                    host_wid = None
+                if host_wid is not None and self._embedded_parent != host_wid:
+                    with self._lock:
+                        self._embed_locked(host)
+
+            # track geometry — scrcpy sizes its window to the video's aspect
+            # ratio; that is the source of truth for the card's video area
+            geo = x_window_geometry(self.xdotool, wid)
+            if geo and geo[2] > 0 and geo[3] > 0:
+                if self._win_size is None or self._win_size != (geo[2], geo[3]):
+                    self._win_size = (geo[2], geo[3])
+                    self.geometry.emit(geo[2], geo[3])
+
+            # keep the child window filling its host widget
+            if host is not None and self.is_embedded:
+                try:
+                    hw, hh = max(1, host.width()), max(1, host.height())
+                except RuntimeError:
+                    hw = hh = 0
+                if hw and hh and self._win_size != (hw, hh):
+                    x_move_resize(self.xdotool, wid, 0, 0, hw, hh)
+                    self._win_size = (hw, hh)
+            time.sleep(0.5)
+
+
 class StreamManager(QtCore.QObject):
     changed = Signal(str)          # serial — state changed, UI refresh
     note = Signal(str)             # status-bar message
+    geometry = Signal(str, int, int)   # serial, video w, h (from scrcpy window)
 
     def __init__(self, config: Config, scrcpy_path: str, parent=None):
         super().__init__(parent)
@@ -746,6 +1099,7 @@ class StreamManager(QtCore.QObject):
         self.scrcpy = scrcpy_path
         self.states = {}
         self.procs = {}
+        self.feeds = {}            # serial -> StreamFeed (embedded mode)
         self.logfiles = {}
         self.device_online = lambda serial: False   # replaced by MainWindow
         self._watchdog = QTimer(self)
@@ -762,8 +1116,19 @@ class StreamManager(QtCore.QObject):
 
     def is_running(self, serial: str) -> bool:
         st = self.state(serial)
-        return st.running and st.pid is not None \
-            and serial in self.procs and self.procs[serial].poll() is None
+        if not st.running:
+            return False
+        feed = self.feeds.get(serial)
+        if feed is not None:
+            return feed.alive
+        proc = self.procs.get(serial)
+        return bool(proc is not None and proc.poll() is None)
+
+    def _auto_restart_ok(self, serial: str) -> bool:
+        try:
+            return bool(self.config.effective_opts(serial).auto_restart)
+        except Exception:
+            return True
 
     # -- control -------------------------------------------------------------
     def start(self, serial: str, opts=None, pos=None, desired: bool = True) -> bool:
@@ -775,6 +1140,48 @@ class StreamManager(QtCore.QObject):
             return True
         if not self.scrcpy:
             st.message = "scrcpy not found — install scrcpy to stream"
+            self.changed.emit(serial)
+            return False
+        embed_ok = EMBED_SUPPORTED and shutil.which("xdotool") \
+            and bool(os.environ.get("DISPLAY"))
+        if embed_ok:
+            return self._start_feed(serial, opts, desired)
+        return self._start_windowed(serial, opts, pos, desired)
+
+    def _start_feed(self, serial: str, opts, desired: bool) -> bool:
+        st = self.state(serial)
+        if not self.device_online(serial):
+            st.message = "Device offline — stream starts when it reconnects"
+            self.changed.emit(serial)
+            return False
+        feed = StreamFeed(self.scrcpy, serial, opts, parent=self)
+        feed.died.connect(lambda reason, s=serial: self._on_feed_died(s, reason))
+        feed.geometry.connect(
+            lambda w, h, s=serial: self.geometry.emit(s, w, h))
+        if not feed.start():
+            self.feeds.pop(serial, None)
+            return False
+        self.feeds[serial] = feed
+        self.procs[serial] = feed.scrcpy_proc
+        st.running = True
+        st.ever_started = True
+        st.blocked = False
+        st.pid = feed.scrcpy_proc.pid if feed.scrcpy_proc else None
+        st.started_at = time.time()
+        st.last_exit = None
+        st.message = ""
+        if desired:
+            st.attempts = 0
+            st.next_retry = 0.0
+        self.note.emit(f"Started stream · {st.serial[:12]}")
+        self.changed.emit(serial)
+        return True
+
+    def _start_windowed(self, serial: str, opts, pos, desired: bool) -> bool:
+        """Fallback (Windows, or no xdotool): one scrcpy window per device."""
+        st = self.state(serial)
+        if not self.device_online(serial):
+            st.message = "Device offline — stream starts when it reconnects"
             self.changed.emit(serial)
             return False
         cmd = build_scrcpy_cmd(self.scrcpy, serial, opts, pos=pos)
@@ -808,6 +1215,7 @@ class StreamManager(QtCore.QObject):
         self.procs[serial] = proc
         st.running = True
         st.ever_started = True
+        st.blocked = False
         st.pid = proc.pid
         st.started_at = time.time()
         st.last_exit = None
@@ -824,6 +1232,10 @@ class StreamManager(QtCore.QObject):
         st.desired = False
         st.next_retry = 0.0
         st.attempts = 0
+        st.blocked = False
+        feed = self.feeds.pop(serial, None)
+        if feed is not None:
+            feed.stop()
         proc = self.procs.pop(serial, None)
         lf = self.logfiles.pop(serial, None)
         if lf is not None:
@@ -853,15 +1265,71 @@ class StreamManager(QtCore.QObject):
     def stop_all(self, quiet: bool = True):
         for serial in list(self.procs.keys()):
             self.stop(serial, quiet=quiet)
+        for feed in list(self.feeds.values()):
+            feed.stop()
+        self.feeds.clear()
         for st in self.states.values():
             st.desired = False
             st.next_retry = 0.0
+            st.blocked = False
 
     def restart(self, serial: str) -> bool:
         self.stop(serial, quiet=True)
         return self.start(serial)
 
+    def reconcile(self, devices: dict) -> list:
+        """Hard-refresh pass: every desired stream whose device is online gets
+        restarted *now* — backoff and auto-restart-block states are ignored.
+        Returns the serials that were (re)started."""
+        restarted = []
+        for serial in list(self.states.keys()):
+            st = self.state(serial)
+            if not st.desired or self.is_running(serial):
+                continue
+            d = devices.get(serial)
+            if not (d and d.online):
+                continue
+            st.blocked = False
+            st.attempts = 0
+            st.next_retry = 0.0
+            restarted.append(serial)
+        for serial in restarted:
+            self.start(serial)
+        return restarted
+
     # -- watchdog --------------------------------------------------------------
+    def _on_feed_died(self, serial: str, reason: str):
+        st = self.state(serial)
+        feed = self.feeds.pop(serial, None)
+        already = serial not in self.procs
+        self.procs.pop(serial, None)
+        if feed is not None:
+            feed.stop()
+        if already and not st.running:
+            return                      # the proc-exit path handled it
+        st.running = False
+        st.pid = None
+        if not st.desired:
+            st.message = ""
+            self.changed.emit(serial)
+            return
+        if not self._auto_restart_ok(serial):
+            st.blocked = True
+            st.next_retry = 0.0
+            st.message = "Stream ended — auto-restart is off for this device"
+            self.changed.emit(serial)
+            return
+        now = time.time()
+        base = float(self.config.data.get("restart_base_s", 2.0))
+        cap = float(self.config.data.get("restart_cap_s", 30.0))
+        if st.started_at and now - st.started_at > 120:
+            st.attempts = 0             # stable long enough -> reset backoff
+        st.attempts += 1
+        delay = min(cap, base * (2 ** (st.attempts - 1)))
+        st.next_retry = now + delay
+        st.message = f"{reason} — restarting in {delay:.0f}s"
+        self.changed.emit(serial)
+
     def _tick(self):
         now = time.time()
         base = float(self.config.data.get("restart_base_s", 2.0))
@@ -877,6 +1345,9 @@ class StreamManager(QtCore.QObject):
                 # scrcpy exited on its own (device pulled, crash, ...)
                 uptime = now - st.started_at if st.started_at else 0.0
                 self.procs.pop(serial, None)
+                feed = self.feeds.pop(serial, None)
+                if feed is not None:
+                    feed.stop()
                 lf = self.logfiles.pop(serial, None)
                 if lf is not None:
                     try:
@@ -897,6 +1368,12 @@ class StreamManager(QtCore.QObject):
                     st.next_retry = 0.0
                     self.changed.emit(serial)
                     continue
+                if not self._auto_restart_ok(serial):
+                    st.blocked = True
+                    st.next_retry = 0.0
+                    st.message = "Stream exited — auto-restart is off for this device"
+                    self.changed.emit(serial)
+                    continue
                 st.attempts += 1
                 delay = min(cap, base * (2 ** (st.attempts - 1)))
                 st.next_retry = now + delay
@@ -906,6 +1383,8 @@ class StreamManager(QtCore.QObject):
 
             # no process: desired streams get resumed / retried here
             if not st.desired or st.running or not st.ever_started:
+                continue
+            if st.blocked:
                 continue
             if not self.device_online(serial):
                 msg = "Device offline — stream resumes when reconnected"
@@ -1110,11 +1589,104 @@ class FlowLayout(QtWidgets.QLayout):
         return y + row_h - cr.y() + self.contentsMargins().bottom()
 
 
+class VideoView(QtWidgets.QWidget):
+    """Host widget for a device's embedded scrcpy window.
+
+    The scrcpy process renders the phone screen into its own X11 window;
+    PhoneDeck reparents that window into this widget (see StreamFeed), so
+    the video lives inside the app and all input goes through scrcpy's
+    native handling (click = tap, drag = swipe, right-click = Back,
+    keyboard types into the phone). This widget only paints the placeholder
+    shown while no stream window covers it.
+    """
+
+    def __init__(self, serial: str, parent=None):
+        super().__init__(parent)
+        self.serial = serial
+        self._feed = None
+        self._placeholder = "Stream offline"
+        self.setMinimumSize(150, 96)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setToolTip("Click / drag to control the phone — right-click = Back")
+
+    # -- feed binding ----------------------------------------------------------
+    def set_feed(self, feed):
+        if self._feed is not None and self._feed is not feed:
+            self._feed.detach_host(self)
+        self._feed = feed
+        if feed is not None:
+            feed.register_host(self)
+        self.update()
+
+    def set_placeholder(self, text: str):
+        if self._placeholder != text:
+            self._placeholder = text
+            self.update()
+
+    # -- painting ----------------------------------------------------------------
+    def paintEvent(self, ev):  # noqa: N802
+        p = QtGui.QPainter(self)
+        p.fillRect(self.rect(), QtGui.QColor("#0a0c11"))
+        if self._placeholder:
+            p.setPen(QtGui.QColor(C_MUTED))
+            f = p.font()
+            f.setPointSizeF(10.0)
+            p.setFont(f)
+            p.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
+                       self._placeholder)
+        p.end()
+
+
+class PopoutWindow(QtWidgets.QWidget):
+    """Detached single-stream window. Closing it re-embeds the stream into
+    the card — the feed itself keeps running either way."""
+    reembed = Signal(str)
+
+    def __init__(self, serial: str, device_name: str, aspect: float = 0.46,
+                 parent=None):
+        super().__init__(parent, Qt.WindowType.Window)
+        self.serial = serial
+        self.setWindowTitle(window_title(serial))   # the tiler finds us by name
+        self.setWindowIcon(make_app_icon())
+
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(8)
+        lbl = QtWidgets.QLabel(device_name or serial)
+        lbl.setObjectName("CardTitle")
+        btn_re = QtWidgets.QPushButton("⧉  Re-embed")
+        btn_re.setToolTip("Move the stream back into the PhoneDeck card "
+                          "(the stream keeps running)")
+        btn_re.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_re.clicked.connect(lambda: self.reembed.emit(self.serial))
+        head.addWidget(lbl)
+        head.addStretch(1)
+        head.addWidget(btn_re)
+
+        self.video = VideoView(serial)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 10)
+        root.setSpacing(8)
+        root.addLayout(head)
+        root.addWidget(self.video, 1)
+
+        # sane default: fit the device aspect inside 1280x820
+        a = max(0.2, min(4.0, aspect or 0.46))
+        h, w = 820.0, 820.0 * a
+        if w > 1280.0:
+            w, h = 1280.0, 1280.0 / a
+        self.resize(max(320, int(w)), max(240, int(h)))
+
+    def closeEvent(self, ev):  # noqa: N802
+        self.reembed.emit(self.serial)
+        ev.accept()
+
+
 class DeviceCard(QtWidgets.QFrame):
     WIDTH = 336
 
     toggle_clicked = Signal(str)
     restart_clicked = Signal(str)
+    popout_clicked = Signal(str)
     opts_changed = Signal(str, dict)
     volume_set = Signal(str, int)     # serial, target percent
     mute_toggle = Signal(str)         # serial
@@ -1128,6 +1700,8 @@ class DeviceCard(QtWidgets.QFrame):
         self._st = StreamState(serial=serial)
         self._opts_visible = False
         self._vol_drag = False
+        self._popped = False          # stream shown in a popped-out window
+        self._cur_aspect = 9.0 / 19.5
         self._build_ui()
 
     # -- construction ----------------------------------------------------------
@@ -1169,6 +1743,44 @@ class DeviceCard(QtWidgets.QFrame):
         srow.addWidget(self.up_label)
         root.addLayout(srow)
 
+        # control row first — always visible without scrolling
+        acts = QtWidgets.QHBoxLayout()
+        acts.setSpacing(8)
+        self.btn_toggle = QtWidgets.QPushButton("▶  Start stream")
+        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle.clicked.connect(lambda: self.toggle_clicked.emit(self.serial))
+        self.btn_restart = QtWidgets.QPushButton("⟳")
+        self.btn_restart.setFixedWidth(38)
+        self.btn_restart.setToolTip("Restart stream")
+        self.btn_restart.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restart.clicked.connect(lambda: self.restart_clicked.emit(self.serial))
+        self.btn_popout = QtWidgets.QPushButton("⧉")
+        self.btn_popout.setFixedWidth(38)
+        self.btn_popout.setToolTip("Pop the stream out into its own window")
+        self.btn_popout.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_popout.setEnabled(False)
+        self.btn_popout.clicked.connect(lambda: self.popout_clicked.emit(self.serial))
+        self.btn_opts = QtWidgets.QPushButton("▾")
+        self.btn_opts.setFixedWidth(38)
+        self.btn_opts.setToolTip("Stream settings for this device")
+        self.btn_opts.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_opts.clicked.connect(self._toggle_opts)
+        acts.addWidget(self.btn_toggle)
+        acts.addWidget(self.btn_restart)
+        acts.addWidget(self.btn_popout)
+        acts.addWidget(self.btn_opts)
+        acts.addStretch(1)
+        root.addLayout(acts)
+
+        # embedded live video — the stream runs headless (scrcpy --no-window);
+        # frames are rendered here. Pop-out detaches it into its own window.
+        self._video_w = self.WIDTH - 32
+        self._video_h = self._video_height_for(self._cur_aspect)
+        self.video = VideoView(self.serial)
+        self.video.set_placeholder("Stream offline — press ▶ to start")
+        self.video.setFixedSize(self._video_w, self._video_h)
+        root.addWidget(self.video)
+
         # volume row: icon + slider + pct + mute toggle (phone media volume)
         vrow = QtWidgets.QHBoxLayout()
         vrow.setSpacing(8)
@@ -1203,27 +1815,6 @@ class DeviceCard(QtWidgets.QFrame):
         # status message appears/disappears (prevents grid reflow jumping)
         self.hint.setFixedHeight(32)
         root.addWidget(self.hint)
-
-        acts = QtWidgets.QHBoxLayout()
-        acts.setSpacing(8)
-        self.btn_toggle = QtWidgets.QPushButton("▶  Start stream")
-        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_toggle.clicked.connect(lambda: self.toggle_clicked.emit(self.serial))
-        self.btn_restart = QtWidgets.QPushButton("⟳")
-        self.btn_restart.setFixedWidth(38)
-        self.btn_restart.setToolTip("Restart stream")
-        self.btn_restart.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_restart.clicked.connect(lambda: self.restart_clicked.emit(self.serial))
-        self.btn_opts = QtWidgets.QPushButton("▾")
-        self.btn_opts.setFixedWidth(38)
-        self.btn_opts.setToolTip("Stream settings for this device")
-        self.btn_opts.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_opts.clicked.connect(self._toggle_opts)
-        acts.addWidget(self.btn_toggle)
-        acts.addWidget(self.btn_restart)
-        acts.addWidget(self.btn_opts)
-        acts.addStretch(1)
-        root.addLayout(acts)
 
         # per-device settings panel (hidden until ▾)
         self.panel = QtWidgets.QFrame()
@@ -1266,9 +1857,43 @@ class DeviceCard(QtWidgets.QFrame):
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed,
                            QtWidgets.QSizePolicy.Policy.Preferred)
         self._refresh()
-        # lock a stable collapsed height so poll updates never reflow the grid
-        self._base_h = max(self.sizeHint().height(), 120)
+        # lock a stable collapsed height so poll updates never reflow the grid;
+        # the video area grows/shrinks with the device orientation instead
+        self._chrome_h = max(self.sizeHint().height() - self._video_h, 120)
+        self._base_h = self._chrome_h + self._video_h
         self.setFixedHeight(self._base_h)
+
+    # -- embedded video sizing ---------------------------------------------------
+    def _video_height_for(self, aspect: float) -> int:
+        h = int(round(self._video_w / max(0.2, aspect)))
+        # clamp so a row of cards stays on screen; very tall/short streams
+        # letterbox slightly inside the area — pop out for a full-size view
+        return max(120, min(560, h))
+
+    def set_video_aspect(self, fw: int, fh: int):
+        """Resize the video area to the stream's real orientation/aspect
+        (fw/fh come from the scrcpy window, which scrcpy sizes to the video)."""
+        if fw <= 0 or fh <= 0:
+            return
+        self.set_video_height(self._video_height_for(fw / fh))
+
+    def set_video_height(self, h: int):
+        if h == self._video_h:
+            return
+        self._chrome_h = self._base_h - self._video_h
+        self._video_h = h
+        self.video.setFixedSize(self._video_w, h)
+        self._base_h = self._chrome_h + h
+        self.setFixedHeight(self._base_h + (self.panel.sizeHint().height()
+                                            if self._opts_visible else 0))
+        w = self
+        while w is not None:
+            w.updateGeometry()
+            w = w.parentWidget()
+
+    def set_popped(self, popped: bool):
+        self._popped = popped
+        self._refresh()
 
     def _toggle_opts(self):
         self._opts_visible = not self._opts_visible
@@ -1353,6 +1978,10 @@ class DeviceCard(QtWidgets.QFrame):
             self.vol_pct_label.setText("–")
         self.vol_icon.set_values(pct, d.muted)
         self.btn_mute.setIcon(volume_icon(d.muted))
+        a = d.aspect
+        if abs(a - self._cur_aspect) > 0.04:
+            self._cur_aspect = a
+            self.set_video_height(self._video_height_for(a))
         self._refresh()
 
     def apply_stream(self, st: StreamState):
@@ -1393,6 +2022,21 @@ class DeviceCard(QtWidgets.QFrame):
         self.state_label.setStyleSheet(f"color:{color};")
         self._dot(color)
         self.hint.setText(hint)  # space always reserved; no visibility flips
+        # video placeholder + pop-out button follow the stream state
+        if self._popped:
+            self.video.set_placeholder("Popped out — re-embed with ⧉")
+        elif st.running:
+            self.video.set_placeholder("")
+        elif st.desired:
+            self.video.set_placeholder("Starting…")
+        elif d is None:
+            self.video.set_placeholder("Waiting for device…")
+        else:
+            self.video.set_placeholder("Stream offline — press ▶ to start")
+        self.btn_popout.setEnabled(st.running or self._popped)
+        self.btn_popout.setToolTip(
+            "Re-embed the stream into this card" if self._popped
+            else "Pop the stream out into its own window")
 
     def set_uptime(self, seconds: float):
         if seconds <= 0:
@@ -1444,6 +2088,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_restart = QtWidgets.QCheckBox("Auto-restart streams that exit / resume on reconnect")
         self.chk_borderless = QtWidgets.QCheckBox("Borderless stream windows")
         self.chk_tile = QtWidgets.QCheckBox("Auto-tile windows after starting streams")
+        self.chk_autostart = QtWidgets.QCheckBox(
+            "Start all online streams automatically when PhoneDeck opens")
 
         d = config.defaults
         self.cmb_bitrate.setCurrentText(str(d.get("bitrate", "4M")))
@@ -1454,6 +2100,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_restart.setChecked(bool(d.get("auto_restart", True)))
         self.chk_borderless.setChecked(bool(d.get("borderless", False)))
         self.chk_tile.setChecked(bool(config.data["ui"].get("auto_tile", True)))
+        self.chk_autostart.setChecked(bool(config.data.get("autostart_streams", False)))
 
         form.addRow("Default bitrate", self.cmb_bitrate)
         form.addRow("Default max size", self.cmb_maxsize)
@@ -1462,6 +2109,7 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("", self.chk_restart)
         form.addRow("", self.chk_borderless)
         form.addRow("", self.chk_tile)
+        form.addRow("", self.chk_autostart)
 
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok |
@@ -1481,6 +2129,7 @@ class SettingsDialog(QtWidgets.QDialog):
         d["auto_restart"] = self.chk_restart.isChecked()
         d["borderless"] = self.chk_borderless.isChecked()
         self.config.data["ui"]["auto_tile"] = self.chk_tile.isChecked()
+        self.config.data["autostart_streams"] = self.chk_autostart.isChecked()
         self.config.save()
 
 
@@ -1543,7 +2192,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, config: Config, autostart: bool = False):
         super().__init__()
         self.config = config
-        self._autostart = autostart
+        self._autostart = autostart or bool(config.data.get("autostart_streams"))
         self._autostart_done = False
         self.setWindowTitle(f"{APP_NAME} — {APP_VERSION}")
         self.setWindowIcon(make_app_icon())
@@ -1559,6 +2208,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.devices = {}
         self.cards = {}
+        self.popouts = {}          # serial -> PopoutWindow
         self._flow_items = {}
         self._order = []
         self._finders = []
@@ -1573,6 +2223,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.manager = StreamManager(config, scrcpy_path, parent=self)
         self.manager.device_online = self._device_online
         self.manager.changed.connect(self._on_stream_changed)
+        self.manager.geometry.connect(self._on_feed_geometry)
         self.manager.note.connect(lambda m: self.statusBar().showMessage(m, 5000))
 
         self._build_ui()
@@ -1596,8 +2247,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("adb not found — install Android platform-tools", 12000)
         if not scrcpy_path:
             self.statusBar().showMessage("scrcpy not found — install scrcpy to stream devices", 12000)
+        elif EMBED_SUPPORTED and not (shutil.which("xdotool")
+                                      and os.environ.get("DISPLAY")):
+            self.statusBar().showMessage(
+                "xdotool not found — streams open as separate windows instead "
+                "of embedded views", 14000)
         if not self.tiler.available:
             self.statusBar().showMessage("Window tiling unavailable (needs xdotool + DISPLAY)", 9000)
+        # clean up scrcpy windows orphaned by a previous (crashed) session
+        QTimer.singleShot(4000, self._reap_orphan_windows)
 
     # -- UI construction ---------------------------------------------------------
     def _build_ui(self):
@@ -1651,7 +2309,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_mute_all.clicked.connect(self._toggle_mute_all)
         self.btn_refresh = QtWidgets.QPushButton("⟳")
         self.btn_refresh.setFixedWidth(38)
-        self.btn_refresh.setToolTip("Refresh device list now")
+        self.btn_refresh.setToolTip("Hard refresh — re-scan devices & restart streams now")
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh.clicked.connect(self._refresh_now)
         self.btn_settings = QtWidgets.QPushButton("⚙")
@@ -1744,13 +2402,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if running:
             ans = QtWidgets.QMessageBox.question(
                 self, "Stop streams?",
-                f"{len(running)} stream window(s) are open.\n"
+                f"{len(running)} stream(s) are running.\n"
                 "Stop them and quit PhoneDeck?",
                 QtWidgets.QMessageBox.StandardButton.Yes |
                 QtWidgets.QMessageBox.StandardButton.Cancel)
             if ans != QtWidgets.QMessageBox.StandardButton.Yes:
                 ev.ignore()
                 return
+        # remember where the user put each popped-out window
+        geoms = self.config.data["ui"].setdefault("popout_geoms", {})
+        for serial, win in self.popouts.items():
+            try:
+                geoms[serial] = bytes(win.saveGeometry().toBase64()).decode()
+            except Exception:
+                pass
+        for win in list(self.popouts.values()):
+            win.video.set_feed(None)
+            win.close()
         self.manager.stop_all(quiet=True)
         if self.poller:
             self.poller.stop()
@@ -1787,7 +2455,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if card is None:
                 card = DeviceCard(serial, parent=self._container)
                 card.toggle_clicked.connect(self._on_toggle)
-                card.restart_clicked.connect(self.manager.restart)
+                card.restart_clicked.connect(self._on_restart)
+                card.popout_clicked.connect(self._on_popout)
                 card.opts_changed.connect(self._on_card_opts)
                 card.volume_set.connect(self._set_volume)
                 card.mute_toggle.connect(self._toggle_mute)
@@ -1799,6 +2468,7 @@ class MainWindow(QtWidgets.QMainWindow):
             card.apply_device(d)
             st = self.manager.state(serial)
             card.apply_stream(st)
+            self._bind_views(serial)
             if st.running and st.started_at:
                 card.set_uptime(time.time() - st.started_at)
 
@@ -1814,10 +2484,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config.set_device_opts(serial, opts)
         self.config.save()
 
+    def _on_feed_geometry(self, serial: str, w: int, h: int):
+        """scrcpy sized its window to the video's aspect — adapt the card's
+        video area so the stream is never letterboxed into the wrong shape."""
+        card = self.cards.get(serial)
+        if card is not None:
+            card.set_video_aspect(w, h)
+
     def _on_stream_changed(self, serial: str):
         card = self.cards.get(serial)
         if card:
             card.apply_stream(self.manager.state(serial))
+        self._bind_views(serial)
         self._update_counts()
 
     def _on_toggle(self, serial: str):
@@ -1825,8 +2503,90 @@ class MainWindow(QtWidgets.QMainWindow):
             self.manager.stop(serial)
         else:
             self.manager.start(serial)
+            if serial in self.popouts:      # only popped-out streams are windows
+                self._schedule_tile(2.0)
+                self._schedule_tile(4.5)
+
+    def _on_restart(self, serial: str):
+        was_popped = serial in self.popouts
+        self.manager.stop(serial, quiet=True)
+        if not self.manager.start(serial) and was_popped:
+            self._reembed(serial)
+        elif was_popped:
             self._schedule_tile(2.0)
-            self._schedule_tile(4.5)
+
+    # -- embedded video / pop-out ------------------------------------------------
+    def _bind_views(self, serial: str):
+        """Point the card's (and popped-out window's) video view at the feed
+        when one exists — or detach it when the stream stops."""
+        feed = self.manager.feeds.get(serial)
+        card = self.cards.get(serial)
+        if card is not None:
+            card.video.set_feed(feed)
+            if feed is None and self.manager.state(serial).running:
+                card.video.set_placeholder(
+                    "Streaming in its own window — install xdotool for embedded views")
+        win = self.popouts.get(serial)
+        if win is not None:
+            win.video.set_feed(feed)
+
+    def _bind_all_views(self):
+        for serial in list(self.cards.keys()):
+            self._bind_views(serial)
+
+    def _on_popout(self, serial: str):
+        if serial in self.popouts:
+            self._reembed(serial)
+            return
+        card = self.cards.get(serial)
+        d = self.devices.get(serial)
+        name = (d.name if d else None) or serial[:12]
+        aspect = d.aspect if d else 9.0 / 19.5
+        win = PopoutWindow(serial, name, aspect=aspect, parent=None)
+        win.reembed.connect(self._reembed)
+        win.destroyed.connect(lambda _o, s=serial: self._on_popout_destroyed(s))
+        # restore the user's saved geometry if present
+        geo = self.config.data["ui"].setdefault("popout_geoms", {}).get(serial)
+        if geo:
+            try:
+                win.setGeometry(QtGui.QByteArray.fromBase64(geo.encode()))
+            except Exception:
+                pass
+        self.popouts[serial] = win
+        self._bind_views(serial)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        if card is not None:
+            card.set_popped(True)
+        self._schedule_tile(1.6)
+        self.statusBar().showMessage(
+            f"Popped out {name} — stream keeps running; ⧉ on the card re-embeds",
+            5000)
+
+    def _on_popout_destroyed(self, serial: str):
+        self.popouts.pop(serial, None)
+        card = self.cards.get(serial)
+        if card is not None:
+            card.set_popped(False)
+
+    def _reembed(self, serial: str):
+        """Bring the popped-out stream back into the card (stream untouched)."""
+        win = self.popouts.pop(serial, None)
+        card = self.cards.get(serial)
+        feed = self.manager.feeds.get(serial)
+        if card is not None and feed is not None:
+            # reparent the scrcpy window into the card FIRST — when the
+            # pop-out's X window is destroyed it would take the child with it
+            card.video.set_feed(feed)
+        if win is not None:
+            win.reembed.disconnect(self._reembed)
+            win.video.set_feed(None)
+            win.close()
+            win.deleteLater()
+        if card is not None:
+            card.set_popped(False)
+        self._bind_views(serial)
 
     def _on_autotile_toggled(self, checked: bool):
         self.config.data["ui"]["auto_tile"] = checked
@@ -1835,9 +2595,31 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tile_all(notify=False)
 
     def _refresh_now(self):
+        """Hard refresh: re-scan devices, clear stale lookups, and force every
+        desired stream whose device is online to restart *now* (ignoring any
+        auto-restart backoff or offline-block state). Equivalent to closing
+        and reopening the app, without losing window geometry or settings."""
+        if self.adb:
+            self.adb.clear_caches()
+        # force a reflow so any changed card heights are re-measured
+        for w in self._flow_items.values():
+            if w.widget() is not None:
+                w.widget().updateGeometry()
+        self.flow.update()
         if self.poller:
             self.poller.request_now()
-        self.statusBar().showMessage("Refreshing…", 2000)
+        # give the fresh scan a moment to populate self.devices, then reconcile
+        QTimer.singleShot(900, self._hard_reconcile)
+        self.statusBar().showMessage("Hard refresh — re-scanning devices…", 3000)
+
+    def _hard_reconcile(self):
+        restarted = self.manager.reconcile(self.devices)
+        n = len(restarted)
+        if n:
+            self.statusBar().showMessage(
+                f"Hard refresh done — {n} stream(s) restarted", 5000)
+        else:
+            self.statusBar().showMessage("Hard refresh done", 3000)
 
     def _update_counts(self):
         online = sum(1 for d in self.devices.values() if d.online)
@@ -1930,24 +2712,25 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.tiler.screen_area()
 
     def tile_all(self, notify: bool = True):
-        serials = list(self.manager.procs.keys())
+        # only popped-out streams exist as windows now — embedded views live
+        # inside the deck and are never tiled
+        serials = [s for s in self.manager.procs.keys() if s in self.popouts]
         if not serials:
             if notify:
-                self.statusBar().showMessage("No running streams to tile", 3000)
+                self.statusBar().showMessage("No popped-out stream windows to tile", 3000)
             return
         if not self.tiler.available:
             if notify:
                 self.statusBar().showMessage("Tiling unavailable on this system", 4000)
             return
         # Measure each stream window's *real* on-screen shape first, then grid
-        # to those shapes — scrcpy keeps video aspect, so fitting the measured
+        # to those shapes — pop-outs keep video aspect, so fitting the measured
         # shape means nobody fights over resizes afterwards.
         self._tile_serials = list(serials)
         self._tile_meas = {}
         for serial in serials:
-            opts = self.config.effective_opts(serial)
             finder = _WindowFinder(self.tiler, serial, window_title(serial),
-                                   opts.borderless, parent=self)
+                                   False, parent=self)   # pop-outs stay decorated
             finder.result.connect(self._on_window_measured)
             finder.finished.connect(
                 lambda f=finder: self._finders.remove(f) if f in self._finders else None)
@@ -1992,8 +2775,51 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._tile_placed += 1
         if self._tile_placed == 0:
             self.statusBar().showMessage(
-                "Couldn't locate stream windows for tiling — restart PhoneDeck "
-                "so streams run in XWayland mode", 12000)
+                "Couldn't locate the popped-out windows for tiling — pop the "
+                "streams out again (⧉) to re-tile them", 12000)
+
+    def _reap_orphan_windows(self):
+        """Close PhoneDeck:: stream windows orphaned by a previous session
+        (crash / kill). Popped-out windows of *this* session are kept."""
+        try:
+            if not isinstance(self.tiler, X11Tiler) or not self.tiler.available:
+                return
+            mine = set()
+            for win in self.popouts.values():
+                try:
+                    mine.add(int(win.winId()))
+                except (RuntimeError, TypeError, ValueError):
+                    pass
+            serials = set(self.devices.keys()) | set(self.manager.states.keys())
+            closed = 0
+            for serial in serials:
+                feed = self.manager.feeds.get(serial)
+                proc = self.manager.procs.get(serial)
+                if (feed is not None and feed.alive) or \
+                        (proc is not None and proc.poll() is None):
+                    continue   # this session owns the stream — its embedded
+                               # child window (or windowed fallback) stays
+                pat = "^" + re.escape(window_title(serial)) + "$"
+                r = run_cmd([self.tiler.xdotool, "search", "--onlyvisible",
+                             "--name", pat], timeout=4)
+                if not r or not r.stdout.strip():
+                    continue
+                for line in r.stdout.split():
+                    try:
+                        wid = int(line)
+                    except ValueError:
+                        continue
+                    if wid in mine:
+                        continue
+                    run_cmd([self.tiler.xdotool, "windowclose", str(wid)],
+                            timeout=4)
+                    closed += 1
+            if closed:
+                self.statusBar().showMessage(
+                    f"Closed {closed} orphaned stream window(s) from a previous "
+                    "session", 6000)
+        except Exception:
+            pass
 
     # -- audio / volume -----------------------------------------------------------
     def _run_async(self, fn, ok_msg: str = ""):
