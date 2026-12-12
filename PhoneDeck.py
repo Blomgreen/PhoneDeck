@@ -882,6 +882,7 @@ class StreamFeed(QtCore.QObject):
         self._wid: Optional[int] = None
         self._embedded_parent: Optional[int] = None
         self._win_size = None           # last observed (w, h)
+        self._last_host_size = None     # host size we last forced the child to
         self._lock = threading.Lock()
         self._watch: Optional[threading.Thread] = None
         self._scrcpy_log = None
@@ -932,11 +933,24 @@ class StreamFeed(QtCore.QObject):
         self._watch.start()
         return True
 
+    def _report_window_size(self, w: int, h: int):
+        """Emit a window-size observation as the video's aspect — unless it
+        is just the forced-host echo (the size we last forced the child to),
+        which carries no orientation information."""
+        if self._last_host_size == (w, h):
+            return
+        self.geometry.emit(w, h)
+
     def register_host(self, widget):
         """Embed the scrcpy window into `widget` (a card view or pop-out)."""
         with self._lock:
             self._host = widget
-            if self._wid is not None:
+            try:
+                host_wid = int(widget.winId())
+            except (RuntimeError, TypeError, ValueError):
+                host_wid = None
+            if (self._wid is not None and host_wid is not None
+                    and self._embedded_parent != host_wid):
                 self._embed_locked(widget)
 
     def detach_host(self, widget=None):
@@ -972,12 +986,21 @@ class StreamFeed(QtCore.QObject):
             host_wid = int(widget.winId())
         except (RuntimeError, TypeError, ValueError):
             return False
+        # report scrcpy's own window size before overwriting it: scrcpy
+        # sizes its window to the video (and re-sizes on rotation) — that is
+        # the source of truth for the card's video area
+        geo = x_window_geometry(self.xdotool, self._wid)
+        if geo and geo[2] > 0 and geo[3] > 0 \
+                and self._win_size != (geo[2], geo[3]):
+            self._win_size = (geo[2], geo[3])
+            self._report_window_size(geo[2], geo[3])
         ok = x_reparent(self.xdotool, self._wid, host_wid)
         if ok:
             w, h = max(1, widget.width()), max(1, widget.height())
             x_move_resize(self.xdotool, self._wid, 0, 0, w, h)
             self._embedded_parent = host_wid
             self._win_size = (w, h)   # forced size — not a video-size signal
+            self._last_host_size = (w, h)
             self.embedded.emit(True)
         return ok
 
@@ -1041,15 +1064,18 @@ class StreamFeed(QtCore.QObject):
                     geo0 = x_window_geometry(self.xdotool, found)
                     if geo0 and geo0[2] > 0 and geo0[3] > 0:
                         self._win_size = (geo0[2], geo0[3])
-                        self.geometry.emit(geo0[2], geo0[3])
+                        self._report_window_size(geo0[2], geo0[3])
                     if host is not None:
                         # pre-position over the host, then embed — minimises
-                        # the flash of the standalone window
+                        # the flash of the standalone window. Move only: the
+                        # resize to the host size happens inside _embed_locked,
+                        # AFTER it has reported scrcpy's native window size.
                         try:
                             gp = host.mapToGlobal(QtCore.QPoint(0, 0))
+                            sw = geo0[2] if (geo0 and geo0[2] > 0) else 640
+                            sh = geo0[3] if (geo0 and geo0[3] > 0) else 360
                             x_move_resize(self.xdotool, found, gp.x(), gp.y(),
-                                          max(1, host.width()),
-                                          max(1, host.height()))
+                                          sw, sh)
                         except (RuntimeError, AttributeError):
                             pass
                         self._embed_locked(host)
@@ -1074,15 +1100,18 @@ class StreamFeed(QtCore.QObject):
             if geo and geo[2] > 0 and geo[3] > 0:
                 if self._win_size is None or self._win_size != (geo[2], geo[3]):
                     self._win_size = (geo[2], geo[3])
-                    self.geometry.emit(geo[2], geo[3])
+                    self._report_window_size(geo[2], geo[3])
 
-            # keep the child window filling its host widget
+            # keep the child window filling its host widget — but only when
+            # the host itself changed size; a scrcpy-side resize (rotation)
+            # is handled by the geometry tracker above, not overwritten here
             if host is not None and self.is_embedded:
                 try:
                     hw, hh = max(1, host.width()), max(1, host.height())
                 except RuntimeError:
                     hw = hh = 0
-                if hw and hh and self._win_size != (hw, hh):
+                if hw and hh and (hw, hh) != self._last_host_size:
+                    self._last_host_size = (hw, hh)
                     x_move_resize(self.xdotool, wid, 0, 0, hw, hh)
                     self._win_size = (hw, hh)
             time.sleep(0.5)
@@ -2488,8 +2517,14 @@ class MainWindow(QtWidgets.QMainWindow):
         """scrcpy sized its window to the video's aspect — adapt the card's
         video area so the stream is never letterboxed into the wrong shape."""
         card = self.cards.get(serial)
-        if card is not None:
-            card.set_video_aspect(w, h)
+        if card is None:
+            return
+        # a size equal to the card's current video area is the forced-host
+        # echo, not a video-size change — ignoring it stops the card from
+        # reverting to the wrong shape when a forced size is re-reported
+        if w == card.video.width() and h == card.video.height():
+            return
+        card.set_video_aspect(w, h)
 
     def _on_stream_changed(self, serial: str):
         card = self.cards.get(serial)
